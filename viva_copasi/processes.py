@@ -685,10 +685,12 @@ class CopasiSteadyStateStep(Step, BaseCopasi):
         # prior solve could seed the next one.
         self._reset_to_initial_state()
 
-        # 1) Prefer counts, otherwise concentrations (keys are SBML IDs)
+        # 1) Prefer counts, otherwise concentrations (keys are SBML IDs).
+        # The second key must match the declared input port (species_concentrations);
+        # reading 'concentrations' silently dropped the wired concentration input.
         spec_data = (
             inputs.get('counts')
-            or inputs.get('concentrations')
+            or inputs.get('species_concentrations')
             or {}
         )
 
@@ -970,10 +972,12 @@ class ParameterEstimationStep(Step, BaseCopasi):
     once and emits the fitted values plus fit statistics.
     """
 
-    # Only simply-typed keys are declared here; bigraph-schema's fill() has no
-    # default for 'any', so the structured inputs (fit_params, experiment_data,
-    # reference_species) are passed through config untyped and read in
-    # initialize() — fill() preserves undeclared config keys.
+    # Every config key is declared: the current bigraph-schema fill() strips
+    # undeclared keys, so leaving the structured inputs out silently dropped
+    # fit_params / reference_species / experiment_data / update_model. fit_params
+    # is a list of {name, lower, upper, start} dicts and experiment_data may be a
+    # DataFrame or inline dict, so both use loose passthrough types (fill keeps a
+    # provided value and defaults to empty); initialize() validates the shape.
     config_schema = {
         'model_source': 'string',
         'reference_model_source': 'string',
@@ -981,6 +985,10 @@ class ParameterEstimationStep(Step, BaseCopasi):
         'reference_intervals': 'integer',
         'param_overrides': 'map[float]',  # perturb fit model before fitting
         'method': 'string',
+        'fit_params': 'list',             # [{name, lower, upper, start}, ...]
+        'reference_species': 'list[string]',
+        'experiment_data': 'tree',        # inline DataFrame or dict, else generated
+        'update_model': {'_type': 'boolean', '_default': True},
     }
 
     def initialize(self, config=None):
