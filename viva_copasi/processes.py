@@ -1,4 +1,6 @@
+import threading
 import warnings
+from collections import OrderedDict
 from pathlib import Path
 from typing import Dict, Any
 
@@ -1203,17 +1205,65 @@ def _traj_constant(ent):
     return ent.getInitialValue()
 
 
-def _copasi_trajectory(dm, sbml, duration, n_points, observables, parameters,
-                       rel_tol, abs_tol, max_steps):
-    import time as _time
+def _copasi_import(sbml):
+    """``addDatamodel`` + ``importSBMLFromString``; a datamodel with ``sbml`` loaded.
+    An unimportable model is a ``ValueError`` and leaves no datamodel behind."""
+    dm = COPASI.CRootContainer.addDatamodel()
     COPASI.CCopasiMessage.getAllMessageText()   # drop earlier messages
     try:
         imported = dm.importSBMLFromString(sbml)
     except COPASI.CCopasiException:
         imported = False
     if not imported:
-        raise ValueError("COPASI could not import the model: "
-                         + COPASI.CCopasiMessage.getAllMessageText().strip())
+        msg = COPASI.CCopasiMessage.getAllMessageText().strip()
+        COPASI.CRootContainer.removeDatamodel(dm)
+        raise ValueError("COPASI could not import the model: " + msg)
+    return dm
+
+
+# Cache of imported datamodels, keyed by (sbml, sorted parameter keys), so a
+# same-model parameter sweep imports the model once and re-runs it: COPASI's
+# importer dominates a short trajectory's wall time, and ``processRaw(True)`` resets
+# the model to its initial values before each run, so re-running a cached model with
+# new parameter values gives the same trajectory as a fresh import (#43). Keying by
+# the parameter key set means two runs that override the same ids share a model
+# (each overwrites those ids), while a different set of ids gets its own — no run
+# can inherit an override a previous run left on an id it does not itself set.
+# NOT thread-safe across the run itself: COPASI is not thread-safe, so this assumes
+# one COPASI call at a time per process (the parallel ensemble path uses separate
+# processes, each with its own cache).
+_MODEL_CACHE: "OrderedDict[tuple, Any]" = OrderedDict()
+_MODEL_CACHE_MAX = 16
+_MODEL_CACHE_LOCK = threading.Lock()
+
+
+def clear_model_cache():
+    """Drop every cached datamodel (freeing COPASI's copy of each)."""
+    with _MODEL_CACHE_LOCK:
+        while _MODEL_CACHE:
+            _, dm = _MODEL_CACHE.popitem()
+            COPASI.CRootContainer.removeDatamodel(dm)
+
+
+def _cached_import(sbml, parameters):
+    """A datamodel with ``sbml`` loaded, imported once per (sbml, parameter-key-set)
+    and reused on later calls. LRU-capped at ``_MODEL_CACHE_MAX`` imports."""
+    key = (sbml, tuple(sorted(parameters)))
+    with _MODEL_CACHE_LOCK:
+        dm = _MODEL_CACHE.get(key)
+        if dm is None:
+            dm = _copasi_import(sbml)   # raises before caching anything on a bad model
+            _MODEL_CACHE[key] = dm
+            while len(_MODEL_CACHE) > _MODEL_CACHE_MAX:
+                _, old = _MODEL_CACHE.popitem(last=False)
+                COPASI.CRootContainer.removeDatamodel(old)
+        _MODEL_CACHE.move_to_end(key)
+        return dm
+
+
+def _copasi_run(dm, duration, n_points, observables, parameters,
+                rel_tol, abs_tol, max_steps):
+    import time as _time
     entities = _traj_apply_parameters(dm.getModel(), parameters)
     task = dm.getTask("Time-Course")
     task.setMethodType(COPASI.CTaskEnum.Method_deterministic)
@@ -1252,7 +1302,7 @@ def _copasi_trajectory(dm, sbml, duration, n_points, observables, parameters,
 def run_trajectory(sbml: str, *, duration: float, n_points: int,
                    observables=None, parameters=None,
                    rel_tol: float = 1e-6, abs_tol: float = 1e-10,
-                   max_steps: int = 1000000):
+                   max_steps: int = 1000000, reuse: bool = True):
     """Run an SBML model to a uniform time course via COPASI.
 
     Returns ``(results, wall_s)`` where ``results`` is
@@ -1261,12 +1311,23 @@ def run_trajectory(sbml: str, *, duration: float, n_points: int,
     ``duration`` is the end time, ``n_points`` the number of output points
     (>= 2, incl. t=0). An unimportable model, or an unknown / assignment-ruled
     parameter id, raises ``ValueError``.
+
+    ``reuse`` (default on) caches the imported model and re-runs it on later calls
+    with the same SBML and the same set of overridden parameter ids, skipping
+    COPASI's import (which dominates a short run); the trajectory is identical to a
+    fresh import because each run resets to initial values. Pass ``reuse=False`` to
+    import a throwaway model for this call (``clear_model_cache()`` empties the
+    cache).
     """
-    dm = COPASI.CRootContainer.addDatamodel()
+    observables, parameters = list(observables or []), dict(parameters or {})
+    if reuse:
+        dm = _cached_import(sbml, parameters)
+        return _copasi_run(dm, duration, n_points, observables, parameters,
+                           rel_tol, abs_tol, max_steps)
+    dm = _copasi_import(sbml)
     try:
-        return _copasi_trajectory(dm, sbml, duration, n_points,
-                                  list(observables or []), dict(parameters or {}),
-                                  rel_tol, abs_tol, max_steps)
+        return _copasi_run(dm, duration, n_points, observables, parameters,
+                           rel_tol, abs_tol, max_steps)
     finally:
         COPASI.CRootContainer.removeDatamodel(dm)
 

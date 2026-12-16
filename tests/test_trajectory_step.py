@@ -49,6 +49,43 @@ def test_run_trajectory_unknown_parameter_is_value_error():
                        parameters={"bogus": 1.0})
 
 
+def test_reuse_matches_fresh_import_across_a_parameter_sweep():
+    """A same-model parameter sweep reuses one imported, already-frozen datamodel;
+    each run must give bit-for-bit the same trajectory as a fresh import (#43)."""
+    from viva_copasi.processes import clear_model_cache
+
+    clear_model_cache()
+    ks = [0.15, 0.45, 0.75]
+    reused = [run_trajectory(SBML, duration=10.0, n_points=11, observables=["S1", "S2"],
+                             parameters={"k1": k})[0] for k in ks]            # reuse=True (default)
+    fresh = [run_trajectory(SBML, duration=10.0, n_points=11, observables=["S1", "S2"],
+                            parameters={"k1": k}, reuse=False)[0] for k in ks]
+    for r, f in zip(reused, fresh):
+        assert r["S1"] == pytest.approx(f["S1"], abs=1e-9, rel=0)
+        assert r["S2"] == pytest.approx(f["S2"], abs=1e-9, rel=0)
+    assert reused[0]["S1"][-1] != reused[-1]["S1"][-1]   # the sweep genuinely depends on k1
+
+
+def test_reuse_caches_one_model_per_sbml_and_param_keyset():
+    from viva_copasi.processes import _MODEL_CACHE, clear_model_cache
+
+    clear_model_cache()
+    run_trajectory(SBML, duration=5.0, n_points=6, observables=["S1"], parameters={"k1": 0.2})
+    run_trajectory(SBML, duration=5.0, n_points=6, observables=["S1"], parameters={"k1": 0.9})
+    assert len(_MODEL_CACHE) == 1                         # same sbml + same param keys -> one import
+    run_trajectory(SBML, duration=5.0, n_points=6, observables=["S1"])   # different key set
+    assert len(_MODEL_CACHE) == 2
+
+
+def test_reuse_false_bypasses_the_cache():
+    from viva_copasi.processes import _MODEL_CACHE, clear_model_cache
+
+    clear_model_cache()
+    run_trajectory(SBML, duration=5.0, n_points=6, observables=["S1"],
+                   parameters={"k1": 0.2}, reuse=False)
+    assert len(_MODEL_CACHE) == 0
+
+
 def test_step_runs_inside_a_composite_and_profiles():
     from process_bigraph import Composite
     from bigraph_schema import allocate_core
