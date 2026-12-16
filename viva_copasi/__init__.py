@@ -5,7 +5,9 @@ from viva_copasi.processes import (
     CopasiUTCStep,
     CopasiSteadyStateStep,
     CopasiUTCProcess,
+    CopasiTrajectoryStep,
     ParameterEstimationStep,
+    run_trajectory,
 )
 from viva_copasi.parameter_estimation import (
     estimate,
@@ -26,7 +28,9 @@ __all__ = [
     'CopasiUTCStep',
     'CopasiSteadyStateStep',
     'CopasiUTCProcess',
+    'CopasiTrajectoryStep',
     'ParameterEstimationStep',
+    'run_trajectory',
     'estimate',
     'build_experiment_dataframe',
     'normalize_fit_parameters',

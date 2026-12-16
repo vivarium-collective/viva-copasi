@@ -24,6 +24,7 @@ from process_bigraph.emitter import RAMEmitter
 from viva_copasi.processes import (
     CopasiFullReportUTCStep,
     CopasiSteadyStateStep,
+    CopasiTrajectoryStep,
     CopasiUTCProcess,
     CopasiUTCStep,
     ParameterEstimationStep,
@@ -39,6 +40,7 @@ def register_processes(core):
     """
     core.register_link("CopasiUTCStep", CopasiUTCStep)
     core.register_link("CopasiFullReportUTCStep", CopasiFullReportUTCStep)
+    core.register_link("CopasiTrajectoryStep", CopasiTrajectoryStep)
     core.register_link("CopasiSteadyStateStep", CopasiSteadyStateStep)
     core.register_link("CopasiUTCProcess", CopasiUTCProcess)
     core.register_link("ParameterEstimationStep", ParameterEstimationStep)

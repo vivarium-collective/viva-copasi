@@ -1145,3 +1145,161 @@ class CopasiFullReportUTCStep(UniformTimeCourseStep):
         columns = [oid for _, oid in keep[1:]]  # drop the leading Time/time pair
         values = [r[1:] for r in rows]
         return time_list, columns, values
+
+
+# ============================================================================
+# Full-trajectory runner + composable Step
+#
+# A reusable "run an SBML model to a uniform time course" COPASI runner, and a
+# process-bigraph Step wrapping it so an SBML engine run executes INSIDE a
+# Composite (and the composite's timing profile sees it). Observables are looked
+# up by SBML id first (a column title is the display name, which differs from the
+# id in many BioModels); species return concentrations; fixed entities return a
+# constant column; parameter overrides apply by SBML id.
+# ============================================================================
+
+
+def _traj_apply_parameters(model, parameters) -> dict:
+    """Apply ``parameters`` by SBML id and return the model's entities by id. Initial
+    assignments are evaluated then frozen, so an override changes only the entity it
+    names: a species its initial concentration, a compartment/global its initial value.
+    An unknown id, or one an assignment rule defines, is a ``ValueError``."""
+    entities = {e.getSBMLId(): e for e in [*model.getCompartments(), *model.getModelValues(),
+                                           *model.getMetabolites()]}
+    if not parameters:
+        return entities
+    unknown = sorted(set(parameters) - set(entities))
+    if unknown:
+        raise ValueError(f"COPASI: the model has no species, compartment or parameter with id {unknown}")
+    ruled = sorted(k for k in parameters
+                   if entities[k].getStatus() == COPASI.CModelEntity.Status_ASSIGNMENT)
+    if ruled:
+        raise ValueError(f"COPASI: {ruled} is defined by an assignment rule, so it can't be set")
+    frozen = [ent for ent in entities.values() if ent.getInitialExpression()]
+    for ent in frozen:
+        ent.setInitialExpression("")
+    if frozen:
+        model.setCompileFlag(True)
+        model.compileIfNecessary()
+    species = {k for k in parameters if isinstance(entities[k], COPASI.CMetab)}
+    for keys, setter, ref in ((set(parameters) - species, "setInitialValue", "getInitialValueReference"),
+                              (species, "setInitialConcentration", "getInitialConcentrationReference")):
+        changed = COPASI.ObjectStdVector()
+        for k in sorted(keys):
+            getattr(entities[k], setter)(float(parameters[k]))
+            changed.append(getattr(entities[k], ref)())
+        if changed.size():
+            model.updateInitialValues(changed)
+    return entities
+
+
+def _traj_constant(ent):
+    """A fixed entity's value (COPASI leaves it out of the time series); None if it can change."""
+    fixed = COPASI.CModelEntity.Status_FIXED
+    if ent is None or ent.getStatus() != fixed:
+        return None
+    if isinstance(ent, COPASI.CMetab):
+        return ent.getInitialConcentration() if ent.getCompartment().getStatus() == fixed else None
+    return ent.getInitialValue()
+
+
+def _copasi_trajectory(dm, sbml, duration, n_points, observables, parameters,
+                       rel_tol, abs_tol, max_steps):
+    import time as _time
+    COPASI.CCopasiMessage.getAllMessageText()   # drop earlier messages
+    try:
+        imported = dm.importSBMLFromString(sbml)
+    except COPASI.CCopasiException:
+        imported = False
+    if not imported:
+        raise ValueError("COPASI could not import the model: "
+                         + COPASI.CCopasiMessage.getAllMessageText().strip())
+    entities = _traj_apply_parameters(dm.getModel(), parameters)
+    task = dm.getTask("Time-Course")
+    task.setMethodType(COPASI.CTaskEnum.Method_deterministic)
+    prob = task.getProblem()
+    n = max(2, int(n_points))
+    prob.setDuration(float(duration)); prob.setStepNumber(n - 1)
+    prob.setTimeSeriesRequested(True); prob.setOutputStartTime(0.0); prob.setAutomaticStepSize(False)
+    task.setScheduled(True); m = task.getMethod()
+    for pn, v in (("Relative Tolerance", rel_tol), ("Absolute Tolerance", abs_tol),
+                  ("Max Internal Steps", max_steps)):
+        p = m.getParameter(pn)
+        p.setValue(float(v)) if p else None
+    task.initializeRaw(COPASI.CCopasiTask.OUTPUT_UI)
+    COPASI.CCopasiMessage.getAllMessageText()
+    t0 = _time.perf_counter()
+    ok = task.processRaw(True)
+    wall = _time.perf_counter() - t0
+    if not ok:
+        raise RuntimeError("COPASI time course failed: "
+                           + COPASI.CCopasiMessage.getAllMessageText().strip())
+    ts = task.getTimeSeries()
+    by_id = {ts.getSBMLId(i, dm): i for i in range(1, ts.getNumVariables())}
+    col = {ts.getTitle(i): i for i in range(ts.getNumVariables())}
+    steps = ts.getRecordedSteps()
+    results = {"time": [ts.getData(s, col.get("Time", 0)) for s in range(steps)]}
+    for k in observables:
+        c = next((x for x in (by_id.get(k), col.get(k), col.get("Values[%s]" % k)) if x is not None), None)
+        if c is not None:   # species -> concentration; any other entity -> its value
+            results[k] = [ts.getConcentrationData(s, c) for s in range(steps)]
+        else:               # fixed entity -> constant column; anything else (e.g. a flux) -> None
+            v = _traj_constant(entities.get(k))
+            results[k] = [v] * steps if v is not None else None
+    return results, wall
+
+
+def run_trajectory(sbml: str, *, duration: float, n_points: int,
+                   observables=None, parameters=None,
+                   rel_tol: float = 1e-6, abs_tol: float = 1e-10,
+                   max_steps: int = 1000000):
+    """Run an SBML model to a uniform time course via COPASI.
+
+    Returns ``(results, wall_s)`` where ``results`` is
+    ``{"time": [...], <observable>: [...]}`` (species as concentrations; a fixed
+    entity as a constant column; a non-recorded, non-fixed id as ``None``).
+    ``duration`` is the end time, ``n_points`` the number of output points
+    (>= 2, incl. t=0). An unimportable model, or an unknown / assignment-ruled
+    parameter id, raises ``ValueError``.
+    """
+    dm = COPASI.CRootContainer.addDatamodel()
+    try:
+        return _copasi_trajectory(dm, sbml, duration, n_points,
+                                  list(observables or []), dict(parameters or {}),
+                                  rel_tol, abs_tol, max_steps)
+    finally:
+        COPASI.CRootContainer.removeDatamodel(dm)
+
+
+class CopasiTrajectoryStep(Step):
+    """Run a full SBML trajectory in ONE firing and emit it, so an engine run
+    executes inside a process-bigraph Composite. Wraps :func:`run_trajectory`.
+
+    Config: ``model_source`` (SBML), ``duration``, ``n_points``, ``observables``,
+    ``parameters``. Output ``result`` =
+    ``{"results": {"time": [...], <obs>: [...]}, "wall": <seconds>}``.
+    """
+
+    config_schema = {
+        "model_source": "string",
+        "duration": "float",
+        "n_points": "integer",
+        "observables": "list[string]",
+        "parameters": "tree",
+    }
+
+    def inputs(self):
+        return {}
+
+    def outputs(self):
+        return {"result": "tree"}
+
+    def update(self, state):
+        c = self.config
+        results, wall = run_trajectory(
+            c["model_source"], duration=float(c["duration"]),
+            n_points=int(c["n_points"]),
+            observables=list(c.get("observables") or []),
+            parameters=dict(c.get("parameters") or {}),
+        )
+        return {"result": {"results": results, "wall": float(wall)}}
