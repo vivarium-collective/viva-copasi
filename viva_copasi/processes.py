@@ -1021,7 +1021,13 @@ class ParameterEstimationStep(Step, BaseCopasi):
     def _build_reference(self) -> DataFrame:
         """Return the reference trace, from inline data or by simulation."""
         inline = self.config.get('experiment_data')
-        if inline is not None:
+        # Use inline data only when it actually carries rows. bigraph-schema's
+        # fill() materializes an *absent* undeclared key as an empty {} (not
+        # None), so `is not None` alone would wrongly take the inline branch with
+        # no data and yield an empty reference ("Experiment has no dependent
+        # data"). `len()` handles dict/list/DataFrame; truthiness of a DataFrame
+        # is ambiguous, so don't test it directly.
+        if inline is not None and len(inline) > 0:
             return self._coerce_experiment(inline)
 
         # Simulate the reference. Use a separately loaded model when a distinct
@@ -1045,11 +1051,16 @@ class ParameterEstimationStep(Step, BaseCopasi):
         return {}
 
     def outputs(self):
+        # Overwrite-typed so this one-shot Step's results REPLACE the store on
+        # each fire rather than accumulate: a bare `float`/`map[float]` output
+        # port adds/appends under bigraph-schema's apply, which compose-api's
+        # registry compliance check (the pbsim_common#21 overwrite rule) refuses
+        # for a step. `solution` stays `any` (opaque COPASI solution record).
         return {
-            'fitted': 'map[float]',
-            'objective': 'float',
-            'rms': 'float',
-            'resim_rmsd': 'float',
+            'fitted': 'overwrite[map[float]]',
+            'objective': 'overwrite[float]',
+            'rms': 'overwrite[float]',
+            'resim_rmsd': 'overwrite[float]',
             'solution': 'any',
         }
 
