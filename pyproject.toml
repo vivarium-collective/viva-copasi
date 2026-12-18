@@ -12,8 +12,8 @@ requires-python = ">=3.11"
 dependencies = [
     "process-bigraph>=1.8.5",
     "bigraph-schema",
-    # Shared uniform-time-course / steady-state Step contract.
-    "engine-core @ git+https://github.com/vivarium-collective/engine-core.git@main",
+    # Shared uniform-time-course / steady-state Step contract (imports as engine_core).
+    "viva-engine-core>=0.2.0",
     "copasi-basico",
     "python-copasi",
     "pyyaml",
