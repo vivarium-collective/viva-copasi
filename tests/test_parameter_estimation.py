@@ -196,3 +196,50 @@ def test_parameter_estimation_step_requires_fit_params(core):
             config={'model_source': TEST_MODEL, 'fit_params': []},
             core=core,
         )
+
+
+def test_empty_experiment_data_falls_through_to_simulation(core):
+    """An empty experiment_data must be treated as 'no inline data', not used.
+
+    bigraph-schema's fill() materializes the undeclared experiment_data key as an
+    empty {} (not None) when a document omits it, so guarding on `is not None`
+    alone wrongly took the inline branch and produced an empty reference
+    ("Experiment has no dependent data"). The reference must instead be simulated.
+    """
+    step = ParameterEstimationStep(
+        config={
+            'model_source': TEST_MODEL,
+            'reference_species': SPECIES,
+            'reference_duration': DUR,
+            'reference_intervals': N,
+            'experiment_data': {},          # what fill() injects for an absent key
+            'param_overrides': {'n': 1.0},
+            'fit_params': [{'name': 'n', 'lower': 0.5, 'upper': 4.0, 'start': 1.0}],
+        },
+        core=core,
+    )
+    ref = step._build_reference()
+    assert not ref.empty
+    assert 'Time' in ref.columns
+    assert all(s in ref.columns for s in SPECIES)
+
+
+def test_step_outputs_are_overwrite_typed(core):
+    """The Step's numeric outputs must be overwrite-typed so a step's results
+    REPLACE the store (compose-api registry compliance: step-outputs-replace).
+
+    A bare float/map[float] output port adds/appends under bigraph-schema's
+    apply, which the registry refuses for a step.
+    """
+    step = ParameterEstimationStep(
+        config={
+            'model_source': TEST_MODEL,
+            'fit_params': [{'name': 'n', 'lower': 0.5, 'upper': 4.0, 'start': 1.0}],
+        },
+        core=core,
+    )
+    outs = step.outputs()
+    assert outs['objective'] == 'overwrite[float]'
+    assert outs['rms'] == 'overwrite[float]'
+    assert outs['resim_rmsd'] == 'overwrite[float]'
+    assert outs['fitted'] == 'overwrite[map[float]]'
